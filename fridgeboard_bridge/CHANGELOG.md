@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0
+
+- Washer, dryer and dishwasher on a smart plug: this app watches the plug's power and tells FridgeBoard when the machine starts and when it's done. The power readings stay in your home.
+
 ## 0.5.0
 
 - People and trackers (`person`, `device_tracker`) can be ticked for the shared screen. Their tile shows Home, Away or the zone they're in. Only the zone goes to FridgeBoard, never a map position, and only when it changes.

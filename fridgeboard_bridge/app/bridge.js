@@ -16,7 +16,7 @@ var http = require('http');
 var fs = require('fs');
 var path = require('path');
 
-var VERSION = '0.4.0';
+var VERSION = '0.6.0';
 var DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
 var PORT = +process.env.PORT || 8099;
 var FILE = path.join(DATA, 'bridge.json');
@@ -34,6 +34,9 @@ var COLOUR_MODES = { hs: 1, rgb: 1, rgbw: 1, rgbww: 1, xy: 1 }; // a light showi
 var TILE = /^(light|switch|fan|input_boolean|scene|script|button|input_button|sensor|binary_sensor|person|device_tracker)\./; // what can be a tile on the shared screen (named and given an icon here)
 var SENSOR_EVERY = 60000; // a sensor's reading goes to FridgeBoard once a minute at most (a power meter changes every second)
 var RECENT = 20;
+// Washers, dryers and dishwashers on a smart plug (FridgeBoard's {"machines"}): watched here, so only "started" and "done"
+// go to FridgeBoard, never the power itself. Started: above its watts for START_MS. Done: below its stopped watts for its quiet minutes
+var START_MS = 30000, MACH_CHECK = 15000;
 
 function log() { console.log.apply(console, [new Date().toISOString().slice(11, 19)].concat([].slice.call(arguments))); }
 
@@ -51,6 +54,34 @@ function server() {
 }
 var recent = []; // what came and went, for the page: { at, dir, type, data }
 function note(dir, type, data) { recent.unshift({ at: Date.now(), dir: dir, type: type, data: data || {} }); if (recent.length > RECENT) recent.length = RECENT; }
+
+// ---------- machines on a plug ----------
+var machines = []; // [{ id, entity, above, below, quiet }], as FridgeBoard last said
+function watts(id) {
+  var st = ha.states[id], v = st ? parseFloat(st.state) : NaN, u = st && st.attributes && st.attributes.unit_of_measurement;
+  return isNaN(v) ? null : u === 'kW' ? v * 1000 : v;
+}
+function machWatched(id) { return machines.some(function (m) { return m.entity === id; }); }
+function machCheck() {
+  var now = Date.now(), run = store.running = store.running || {}, changed = false;
+  machines.forEach(function (m) {
+    var w = watts(m.entity), r = run[m.id];
+    if (w === null) return; // (unavailable: wait)
+    if (!r) {
+      if (w > m.above) { m.highSince = m.highSince || now; if (now - m.highSince >= START_MS) { run[m.id] = { at: now, low: 0 }; changed = true; note('in', 'machine', { id: m.id, started: true }); machSend({ machine: { id: m.id, on: true } }); } }
+      else m.highSince = 0;
+      return;
+    }
+    if (w < m.below) { if (!r.low) { r.low = now; changed = true; } else if (now - r.low >= m.quiet * 60e3) { delete run[m.id]; changed = true; note('in', 'machine', { id: m.id, done: true }); machSend({ machine: { id: m.id, done: true } }); } }
+    else if (r.low) { r.low = 0; changed = true; } // (a pause mid-cycle: still going)
+  });
+  Object.keys(run).forEach(function (id) { if (!machines.some(function (m) { return m.id === id; })) { delete run[id]; changed = true; } }); // (taken off the plug on the phone)
+  if (changed) save();
+}
+// Started or done while FridgeBoard can't be reached: kept, and sent once it can
+function machSend(o) { if (fb.live) return fbSend(o); (store.pend = store.pend || []).push(o); store.pend = store.pend.slice(-20); save(); }
+function machFlush() { var p = store.pend || []; if (!p.length) return; store.pend = []; save(); p.forEach(fbSend); }
+setInterval(machCheck, MACH_CHECK);
 
 // ---------- Home Assistant ----------
 var ha = { ws: null, live: false, error: '', states: {}, areaOf: {}, location: '', nextId: 1, waits: {} };
@@ -138,6 +169,7 @@ function haEvent(ev) {
   if (store.ticked.indexOf(cur.entity_id) < 0) return; // never sent: it wasn't ticked
   var a = slim(cur), b = old ? slim(old) : null;
   if (b && a.state === b.state && a.ev === b.ev && a.b === b.b && a.c === b.c) return; // just other attributes changed
+  if (machWatched(a.id)) return machCheck(); // (a machine's power: worked out here, never sent)
   if (/^sensor\./.test(a.id)) return sensorSend(a.id);
   fbSend({ states: [a] });
 }
@@ -183,7 +215,7 @@ function entitiesOut() {
 function fbSendAll() {
   if (!fb.live) return;
   fbSend({ entities: entitiesOut() });
-  fbSend({ initial: true, states: store.ticked.filter(function (id) { return ha.states[id]; }).map(function (id) { return slim(ha.states[id]); }) });
+  fbSend({ initial: true, states: store.ticked.filter(function (id) { return ha.states[id] && !machWatched(id); }).map(function (id) { return slim(ha.states[id]); }) });
 }
 function fbConnect() {
   clearTimeout(fb.timer);
@@ -202,9 +234,14 @@ function fbConnect() {
       log('Connected to FridgeBoard (' + store.household + ')');
       clearInterval(fb.beat);
       fb.beat = setInterval(function () { fbSend({ p: 1 }); }, 30000); // CloudFront closes a socket that's quiet for a minute
-      return fbSendAll();
+      fbSendAll(); return machFlush();
     }
     if (msg.labels && typeof msg.labels === 'object') { store.labels = msg.labels; save(); return; } // the family's own names and icons
+    if (Array.isArray(msg.machines)) { // the machines on a plug, to watch (their power stays here)
+      machines = msg.machines.filter(function (m) { return m && /^sensor\.[a-z0-9_]+$/.test(String(m.entity)) && store.ticked.indexOf(m.entity) >= 0; })
+        .map(function (m) { return { id: String(m.id), entity: String(m.entity), above: +m.above || 10, below: +m.below || 0, quiet: +m.quiet || 5, highSince: 0 }; });
+      return machCheck();
+    }
     if (msg.fire) { // something happened on FridgeBoard: fired in HA for the family's automations
       var data = Object.assign({ type: msg.fire.type }, msg.fire.data || {});
       note('out', msg.fire.type, data);

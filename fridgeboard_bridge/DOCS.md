@@ -32,6 +32,17 @@ Step-by-step guides and ready-made blueprints: https://fridgeboard.me/home-assis
 
 A tile is 1 by 1, 2 by 1 or 1 by 2. A sensor's reading is sent at most once a minute. Locks, garage doors and alarms can't be tiles. Dimming needs version 0.3.0 of this app.
 
+## Washer, dryer and dishwasher on a smart plug
+
+A smart plug that measures power can tell FridgeBoard when the washing machine, dryer or dishwasher has finished. The shared screen goes green with "The washing is done" until someone taps **Emptied it**.
+
+1. Tick the plug's power sensor (the one in watts, like `sensor.washer_power`) on this app's page.
+2. On the phone, go to **Settings › Washing and dishes**, open the machine and pick **Smart plug**, then its power sensor.
+
+This app watches the power itself, so the readings never leave your home. Only "started" and "done" go to FridgeBoard. It's started once the power stays above the **running** watts for 30 seconds, and done once it stays below the **stopped** watts for the minutes set on the phone. Dryers often turn the drum for a few seconds every couple of minutes after they finish, so they start at 10 minutes.
+
+Check the plug's rating first. A dryer can draw close to a 10 A plug's limit. An energy monitor on the circuit works too, as long as it shows the machine's power as a sensor.
+
 ## When something happens on FridgeBoard
 
 Every time something happens on FridgeBoard, it fires a `fridgeboard_event` here.
