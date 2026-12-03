@@ -16,7 +16,7 @@ var http = require('http');
 var fs = require('fs');
 var path = require('path');
 
-var VERSION = '0.6.0';
+var VERSION = '0.6.1';
 var DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
 var PORT = +process.env.PORT || 8099;
 var FILE = path.join(DATA, 'bridge.json');
@@ -84,7 +84,7 @@ function machFlush() { var p = store.pend || []; if (!p.length) return; store.pe
 setInterval(machCheck, MACH_CHECK);
 
 // ---------- Home Assistant ----------
-var ha = { ws: null, live: false, error: '', states: {}, areaOf: {}, location: '', nextId: 1, waits: {} };
+var ha = { ws: null, live: false, error: '', states: {}, areaOf: {}, location: '', nextId: 1, waits: {}, heard: 0 };
 function haUrl() {
   if (process.env.SUPERVISOR_TOKEN) return { url: 'ws://supervisor/core/websocket', token: process.env.SUPERVISOR_TOKEN };
   if (process.env.HA_URL && process.env.HA_TOKEN) return { url: process.env.HA_URL.replace(/\/+$/, '').replace(/^http/, 'ws') + '/api/websocket', token: process.env.HA_TOKEN };
@@ -112,9 +112,11 @@ function haConnect() {
   if (!at) { ha.error = 'No Home Assistant to talk to (set HA_URL and HA_TOKEN outside an add-on)'; return; }
   var ws;
   try { ws = new WebSocket(at.url); } catch (e) { ha.error = e.message; return setTimeout(haConnect, 10000); }
-  ha.ws = ws;
+  ha.ws = ws; ha.heard = Date.now();
   ws.onmessage = function (m) {
     var msg;
+    if (ha.ws !== ws) return; // an old socket, dropped for going quiet
+    ha.heard = Date.now();
     try { msg = JSON.parse(m.data); } catch (e) { return; }
     if (msg.type === 'auth_required') return ws.send(JSON.stringify({ type: 'auth', access_token: at.token }));
     if (msg.type === 'auth_invalid') { ha.error = 'Home Assistant refused the token'; return; }
@@ -123,12 +125,25 @@ function haConnect() {
     if (msg.type === 'event' && msg.event) haEvent(msg.event);
   };
   ws.onclose = function () {
+    if (ha.ws !== ws) return;
     if (ha.live) log('Home Assistant connection closed; trying again');
     ha.live = false; ha.ws = null; ha.waits = {};
     setTimeout(haConnect, 5000);
   };
   ws.onerror = function () {};
 }
+// Home Assistant answers a ping with a pong: sent every 30 s, and a socket with nothing back for 90 s (or not signed in after 30) is dialled again
+setInterval(function () {
+  if (!ha.ws) return;
+  var quiet = Date.now() - ha.heard;
+  if (quiet > (ha.live ? 90000 : 30000)) {
+    log('Home Assistant ' + (ha.live ? 'went quiet' : 'didn\'t answer') + '; dialling again');
+    var ws = ha.ws; ha.ws = null; ha.live = false; ha.waits = {};
+    try { ws.close(); } catch (e) {}
+    return setTimeout(haConnect, 5000);
+  }
+  if (ha.live) haSend('ping');
+}, 30000);
 function haReady() {
   ha.live = true; ha.error = '';
   log('Connected to Home Assistant');
@@ -195,7 +210,11 @@ function doTile(d) {
 }
 
 // ---------- FridgeBoard ----------
-var fb = { ws: null, live: false, error: '', wait: 5000, timer: null, beat: null };
+var fb = { ws: null, live: false, error: '', wait: 5000, timer: null, beat: null, heard: 0, fails: 0, since: 0 };
+// A socket can go quiet without closing (the server stops mid-crash, a router drops it, a hand-off that's never answered):
+// not said hello within HELLO_MS, or nothing back (not even the pong to our ping) for QUIET_MS, and it's dropped and dialled again
+var HELLO_MS = 30000, QUIET_MS = 90000;
+var REPLACED_MS = 10 * 60e3; // another bridge took this household's link: look again this much later, not never (it may have been our own older socket)
 function fbSend(o) { if (fb.ws && fb.live) fb.ws.send(JSON.stringify(o)); }
 function entitiesOut() {
   return store.ticked.map(function (id) {
@@ -218,20 +237,23 @@ function fbSendAll() {
   fbSend({ initial: true, states: store.ticked.filter(function (id) { return ha.states[id] && !machWatched(id); }).map(function (id) { return slim(ha.states[id]); }) });
 }
 function fbConnect() {
-  clearTimeout(fb.timer);
+  clearTimeout(fb.timer); fb.pending = false;
   if (!store.token || fb.ws) return;
   var url = server().replace(/^http/, 'ws') + '/api/bridge/socket', ws;
   try { ws = new WebSocket(url); } catch (e) { fb.error = e.message; return fbRetry(); }
-  fb.ws = ws;
-  ws.onopen = function () { ws.send(JSON.stringify({ token: store.token, version: VERSION })); };
+  fb.ws = ws; fb.heard = Date.now(); fb.since = 0;
+  ws.onopen = function () { if (fb.ws === ws) ws.send(JSON.stringify({ token: store.token, version: VERSION })); };
   ws.onmessage = function (m) {
     var msg;
     if (fb.ws !== ws) return; // an old connection, replaced by linking again
+    fb.heard = Date.now();
     try { msg = JSON.parse(m.data); } catch (e) { return; }
+    if (msg.pong) return;
     if (msg.hello) {
-      fb.live = true; fb.error = ''; fb.wait = 5000;
+      fb.live = true; fb.error = ''; fb.since = Date.now();
       if (msg.hello.household && msg.hello.household !== store.household) { store.household = msg.hello.household; save(); }
-      log('Connected to FridgeBoard (' + store.household + ')');
+      log('Connected to FridgeBoard (' + store.household + ')' + (fb.fails ? ' after ' + fb.fails + ' tries' : ''));
+      fb.fails = 0;
       clearInterval(fb.beat);
       fb.beat = setInterval(function () { fbSend({ p: 1 }); }, 30000); // CloudFront closes a socket that's quiet for a minute
       fbSendAll(); return machFlush();
@@ -253,21 +275,51 @@ function fbConnect() {
   ws.onclose = function (e) {
     if (fb.ws !== ws) return;
     clearInterval(fb.beat);
-    var was = fb.live;
+    var was = fb.live, lasted = fb.since && Date.now() - fb.since;
     fb.live = false; fb.ws = null;
+    if (lasted > 5 * 60e3) fb.wait = 5000; // it had been fine a while: start again quickly
     if (e.code === 4001) { // unlinked on the phone (or the token's no good): wait for a new code
       log('FridgeBoard says this bridge isn\'t linked any more');
       store.token = ''; save();
       fb.error = 'Unlinked from FridgeBoard. Get a new code on the phone to link again.';
       return;
     }
-    if (e.code === 4000) { fb.error = 'Another bridge was linked to this household'; return; } // replaced: don't fight it
-    if (was) log('FridgeBoard connection closed; trying again');
+    if (e.code === 4000) { // replaced by another bridge (or by our own newer socket, if an old one got there late): don't fight it, but look again later
+      fb.error = 'Another bridge was linked to this household. Trying again in ' + REPLACED_MS / 60e3 + ' minutes.';
+      log('FridgeBoard says another bridge took over; trying again in ' + REPLACED_MS / 60e3 + ' minutes');
+      fbLater(REPLACED_MS);
+      return;
+    }
+    if (was) log('FridgeBoard connection closed (' + (e.code || 'no code') + '); trying again');
     fbRetry();
   };
-  ws.onerror = function () { fb.error = 'Can\'t reach ' + server(); };
+  ws.onerror = function () { if (fb.ws === ws) fb.error = 'Can\'t reach ' + server(); };
 }
-function fbRetry() { fb.timer = setTimeout(fbConnect, fb.wait); fb.wait = Math.min(fb.wait * 2, 60000); }
+// Drop a socket that's gone quiet, and dial again (its close, if it ever comes, is ignored: fb.ws isn't it any more)
+function fbDrop(why) {
+  var ws = fb.ws;
+  if (!ws) return;
+  log('FridgeBoard ' + why + '; dialling again');
+  clearInterval(fb.beat);
+  fb.ws = null; fb.live = false; fb.error = 'FridgeBoard ' + why;
+  try { ws.close(); } catch (e) {}
+  fbRetry();
+}
+function fbRetry() {
+  clearTimeout(fb.timer);
+  fb.fails++;
+  if (fb.fails === 1 || fb.fails % 10 === 0) log('Can\'t reach FridgeBoard yet (' + (fb.error || 'no answer') + '); trying again in ' + Math.round(fb.wait / 1000) + ' s');
+  fbLater(fb.wait); fb.wait = Math.min(fb.wait * 2, 60000);
+}
+function fbLater(ms) { clearTimeout(fb.timer); fb.pending = true; fb.timer = setTimeout(function () { fb.pending = false; fbConnect(); }, ms); }
+// Every 10 s: is the socket still answering? (And a linked bridge with no socket and nothing planned gets one: belt and braces)
+setInterval(function () {
+  if (fb.ws) {
+    var quiet = Date.now() - fb.heard;
+    if (!fb.live && quiet > HELLO_MS) return fbDrop('didn\'t answer');
+    if (fb.live && quiet > QUIET_MS) return fbDrop('went quiet');
+  } else if (store.token && !fb.pending) fbConnect();
+}, 10000);
 
 // ---------- the page in HA's sidebar (ingress) ----------
 // Only HA's ingress proxy may open it (172.30.32.2): it's HA that checks who's signed in.

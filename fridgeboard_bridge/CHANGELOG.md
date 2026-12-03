@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1
+
+- Links back up to FridgeBoard by itself after FridgeBoard has been down or the connection has gone quiet. Before, some outages left it waiting until it was restarted.
+- The same for its link to Home Assistant.
+- New icon, to match FridgeBoard's.
+
 ## 0.6.0
 
 - Washer, dryer and dishwasher on a smart plug: this app watches the plug's power and tells FridgeBoard when the machine starts and when it's done. The power readings stay in your home.
